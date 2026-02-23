@@ -51,6 +51,9 @@ class Chat(Base):
     messages: Mapped[list["Message"]] = relationship(  # noqa: F821
         back_populates="chat", cascade="all, delete-orphan", order_by="Message.created_at"
     )
+    telegram_link: Mapped["TelegramLink | None"] = relationship(  # noqa: F821
+        back_populates="chat", cascade="all, delete-orphan", uselist=False
+    )
 
     def __repr__(self) -> str:
         return f"<Chat id={self.id} source_id={self.source_id} title={self.title!r}>"

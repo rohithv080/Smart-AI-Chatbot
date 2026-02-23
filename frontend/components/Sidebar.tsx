@@ -71,7 +71,7 @@ export default function Sidebar() {
   async function handleNewChat(sourceId: string, sourceName: string) {
     const chat = await chatsApi.create(sourceId, `Chat with ${truncate(sourceName, 30)}`);
     await loadData();
-    router.push(`/chat/${chat.id}`);
+    router.push(`/chat/${chat.id}?telegram=true`);
   }
 
   async function handleDeleteChat(chatId: string, e: React.MouseEvent) {

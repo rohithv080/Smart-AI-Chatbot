@@ -46,6 +46,12 @@ class Settings(BaseSettings):
     REDIS_URL: str = "redis://localhost:6379/0"
     CACHE_TTL_SECONDS: int = 3600
 
+    # ── Telegram Bot ─────────────────────────────────────────────────────────
+    # Each chat stores its own bot token — only a base URL is needed server-side
+    # so Telegram can reach your backend with webhooks.
+    # Set this to the public HTTPS URL of your backend (e.g. via ngrok locally).
+    TELEGRAM_WEBHOOK_BASE_URL: str = ""    # e.g. https://abc123.ngrok.io
+
     # ── Chunking ──────────────────────────────────────────────────────────────
     CHUNK_SIZE_TOKENS: int = 600
     CHUNK_OVERLAP_TOKENS: int = 75

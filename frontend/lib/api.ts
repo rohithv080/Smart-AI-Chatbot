@@ -183,3 +183,30 @@ export const messagesApi = {
     }
   },
 };
+
+// ── Telegram ────────────────────────────────────────────────────────────
+
+export interface TelegramLinkResponse {
+  linked: boolean;
+  bot_username: string;
+  message: string;
+}
+
+export const telegramApi = {
+  /** Save bot_token + bot_username for a chat and register the webhook. */
+  link: (
+    chatId: string,
+    botToken: string,
+    botUsername: string,
+  ): Promise<TelegramLinkResponse> =>
+    request(`/telegram/link/${chatId}`, {
+      method: "POST",
+      body: JSON.stringify({ bot_token: botToken, bot_username: botUsername }),
+    }),
+
+  status: (chatId: string): Promise<{ linked: boolean; bot_username: string | null }> =>
+    request(`/telegram/status/${chatId}`),
+
+  unlink: (chatId: string): Promise<void> =>
+    request(`/telegram/unlink/${chatId}`, { method: "DELETE" }),
+};

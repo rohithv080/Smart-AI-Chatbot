@@ -14,16 +14,19 @@ import Sidebar from "@/components/Sidebar";
 
 interface Props {
   params: Promise<{ chat_id: string }>;
+  searchParams: Promise<{ telegram?: string }>;
 }
 
-export default async function ChatPage({ params }: Props) {
+export default async function ChatPage({ params, searchParams }: Props) {
   const { chat_id } = await params;
+  const sp = await searchParams;
+  const autoOpenTelegram = sp?.telegram === "true";
 
   return (
     <div className="flex h-full">
       <Sidebar />
       <main className="flex-1 flex flex-col min-h-0 overflow-hidden">
-        <ChatInterface chatId={chat_id} />
+        <ChatInterface chatId={chat_id} autoOpenTelegram={autoOpenTelegram} />
       </main>
     </div>
   );

@@ -15,6 +15,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.config import get_settings
 from app.database import create_all_tables
 from app.routers import sources, chats, messages
+from app.routers import telegram as telegram_router
 
 logging.basicConfig(
     level=logging.INFO,
@@ -79,6 +80,7 @@ def create_app() -> FastAPI:
     app.include_router(sources.router, prefix=API_PREFIX)
     app.include_router(chats.router, prefix=API_PREFIX)
     app.include_router(messages.router, prefix=API_PREFIX)
+    app.include_router(telegram_router.router, prefix=API_PREFIX)
 
     # ── Health check ───────────────────────────────────────────────────────────
     @app.get("/health", tags=["Health"])
