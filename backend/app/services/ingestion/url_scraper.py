@@ -63,7 +63,12 @@ async def scrape_url(url: str) -> str:
     if _needs_playwright(raw_html):
         logger.info("JS site detected — switching to Playwright for %s", url)
         try:
-            raw_html = await _fetch_with_playwright(url)
+            raw_html, inner_text = await _fetch_with_playwright(url)
+            # inner_text is the rendered visible text from Playwright — use it
+            # directly if it's sufficiently large and clean
+            if inner_text and len(inner_text.strip()) > 300 and _is_human_readable(inner_text):
+                logger.info("Using Playwright inner_text (%d chars) for %s", len(inner_text), url)
+                return _collapse_whitespace(inner_text)
         except Exception as exc:
             logger.warning("Playwright failed for %s: %s — using httpx result", url, exc)
 
@@ -99,13 +104,17 @@ async def scrape_url_crawl(start_url: str, max_pages: int = 1) -> list[dict]:
         async with sem:
             # Full three-tier pipeline per page
             raw_html = await _fetch_with_httpx(url)
+            inner_text = ""
             if _needs_playwright(raw_html):
                 logger.info("JS site detected in crawl — Playwright for %s", url)
                 try:
-                    raw_html = await _fetch_with_playwright(url)
+                    raw_html, inner_text = await _fetch_with_playwright(url)
                 except Exception as exc:
                     logger.warning("Playwright failed for %s: %s", url, exc)
-            text = _html_to_text(raw_html, url)
+            if inner_text and len(inner_text.strip()) > 300 and _is_human_readable(inner_text):
+                text = _collapse_whitespace(inner_text)
+            else:
+                text = _html_to_text(raw_html, url)
             return url, text, raw_html
 
     while queue and len(results) < max_pages:
@@ -168,10 +177,16 @@ def _needs_playwright(html: str) -> bool:
 
     Triggers when:
     - Visible text after static fetch is under 800 chars (almost empty body)
+    - Visible text is binary/garbage (> 800 chars but not human-readable)
     - Page contains known SPA root div / framework markers
     """
     visible = BeautifulSoup(html, "lxml").get_text()
-    if len(visible.strip()) < 800:
+    stripped = visible.strip()
+    if len(stripped) < 800:
+        return True
+    # Binary/garbled response — even if "long", it's not real content
+    if not _is_human_readable(stripped[:3000]):
+        logger.info("Static fetch returned unreadable content — triggering Playwright")
         return True
     if _JS_SITE_PATTERNS.search(html):
         return True
@@ -205,15 +220,19 @@ async def _fetch_with_httpx(url: str) -> str:
         return resp.text
 
 
-async def _fetch_with_playwright(url: str) -> str:
+async def _fetch_with_playwright(url: str) -> tuple[str, str]:
     """
     Full browser scrape for JS-heavy sites (React, Vue, Angular SPAs).
 
+    Returns (html, inner_text) where:
+    - html: full DOM HTML (for fallback processing)
+    - inner_text: the actual visible text rendered on screen (clean, no JS/CSS noise)
+
     Strategy:
     1. Launch headless Chromium with realistic viewport + headers
-    2. Wait for DOM content + an extra 2 s for late JS hydration
+    2. Wait for networkidle to ensure XHR/fetch data is loaded
     3. Scroll to the bottom to trigger lazy-loaded content
-    4. Wait briefly, then capture final HTML
+    4. Capture both HTML and inner_text
     """
     try:
         from playwright.async_api import async_playwright
@@ -245,13 +264,17 @@ async def _fetch_with_playwright(url: str) -> str:
         )
 
         try:
-            await page.goto(url, wait_until="domcontentloaded", timeout=45_000)
+            # networkidle ensures XHR/fetch data is loaded (critical for SPAs)
+            await page.goto(url, wait_until="networkidle", timeout=60_000)
         except Exception:
-            # Some sites trigger timeout on networkidle — try a simpler wait
-            await page.goto(url, wait_until="commit", timeout=45_000)
+            try:
+                # networkidle timed out — fall back to domcontentloaded + extra wait
+                await page.goto(url, wait_until="domcontentloaded", timeout=45_000)
+            except Exception:
+                await page.goto(url, wait_until="commit", timeout=45_000)
 
-        # Let late JS hydration finish
-        await page.wait_for_timeout(2500)
+        # Let late JS hydration / lazy components finish
+        await page.wait_for_timeout(4000)
 
         # Scroll to bottom to trigger lazy-loaded content
         await page.evaluate("""
@@ -271,9 +294,128 @@ async def _fetch_with_playwright(url: str) -> str:
         await page.wait_for_timeout(1000)
 
         html = await page.content()
+
+        # Extract the actual visible text — much cleaner than parsing HTML for SPAs
+        try:
+            inner_text = await page.inner_text("body")
+        except Exception:
+            inner_text = ""
+
         await browser.close()
-        logger.info("Playwright fetched %d chars from %s", len(html), url)
-        return html
+        logger.info("Playwright fetched html=%d chars, inner_text=%d chars from %s",
+                    len(html), len(inner_text), url)
+        return html, inner_text
+
+
+def _is_human_readable(text: str, threshold: float = 0.85) -> bool:
+    """
+    Return True if at least `threshold` fraction of the NON-WHITESPACE
+    characters are printable human-readable glyphs.
+
+    Evaluates only non-whitespace characters so that text with many
+    newlines (e.g. lists from inner_text) isn't incorrectly rejected.
+    Explicitly excludes U+FFFD (replacement char = binary garbage decoded
+    as UTF-8) which Python's isprintable() incorrectly marks as printable.
+    """
+    if not text:
+        return False
+    non_ws = [c for c in text if not c.isspace()]
+    if not non_ws:
+        return False
+    readable = sum(1 for c in non_ws if c != '\ufffd' and c.isprintable())
+    return (readable / len(non_ws)) >= threshold
+
+
+def _flatten_json(obj, *, max_depth: int = 8, _depth: int = 0) -> list[str]:
+    """
+    Recursively walk a JSON object and collect all non-empty string leaf values.
+    Skips internal-looking keys (URLs, base64, hashes, numeric ids).
+    """
+    if _depth > max_depth:
+        return []
+    _SKIP_PATTERN = re.compile(r'^(https?://|data:|[0-9a-f]{32,}|__)', re.IGNORECASE)
+    parts: list[str] = []
+    if isinstance(obj, str):
+        v = obj.strip()
+        if len(v) > 15 and not _SKIP_PATTERN.match(v) and _is_human_readable(v):
+            parts.append(v)
+    elif isinstance(obj, (list, tuple)):
+        for item in obj:
+            parts.extend(_flatten_json(item, max_depth=max_depth, _depth=_depth + 1))
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            # Skip keys that are likely metadata noise
+            if isinstance(k, str) and k.lower() in (
+                "id", "uuid", "href", "src", "url", "path",
+                "backgroundimage", "imageurl", "icon", "thumbnail",
+                "color", "classname", "style",
+            ):
+                continue
+            parts.extend(_flatten_json(v, max_depth=max_depth, _depth=_depth + 1))
+    return parts
+
+
+def _extract_embedded_json(html: str, title: str = "") -> str:
+    """
+    Extract structured text from JSON payloads embedded in HTML:
+    - <script id="__NEXT_DATA__"> (Next.js page props)
+    - <script type="application/json"> (generic embedded state)
+    - <script type="application/ld+json"> (JSON-LD structured data)
+
+    Returns flattened text, or empty string if nothing useful found.
+    """
+    soup = BeautifulSoup(html, "lxml")
+    candidates: list[str] = []
+
+    # 1. Next.js page data
+    next_script = soup.find("script", id="__NEXT_DATA__")
+    if next_script and next_script.string:
+        try:
+            data = json.loads(next_script.string)
+            # Page props live under props.pageProps
+            page_props = data.get("props", {}).get("pageProps", data)
+            parts = _flatten_json(page_props)
+            if parts:
+                candidates.append("\n".join(parts))
+                logger.info("__NEXT_DATA__ extracted %d text fragments", len(parts))
+        except (json.JSONDecodeError, AttributeError):
+            pass
+
+    # 2. JSON-LD structured data (rich SEO data — often has descriptions, names, etc.)
+    for script in soup.find_all("script", type="application/ld+json"):
+        if script.string:
+            try:
+                data = json.loads(script.string)
+                parts = _flatten_json(data)
+                if parts:
+                    candidates.append("\n".join(parts))
+            except (json.JSONDecodeError, AttributeError):
+                pass
+
+    # 3. Generic embedded JSON blobs (React app state, Nuxt payload, etc.)
+    for script in soup.find_all("script", type="application/json"):
+        if script.string and len(script.string) > 200:
+            try:
+                data = json.loads(script.string)
+                parts = _flatten_json(data)
+                if parts:
+                    candidates.append("\n".join(parts))
+            except (json.JSONDecodeError, AttributeError):
+                pass
+
+    if not candidates:
+        return ""
+
+    combined = (f"{title}\n\n" if title else "") + "\n\n".join(candidates)
+    # Deduplicate consecutive repeated lines
+    seen: set[str] = set()
+    deduped: list[str] = []
+    for line in combined.splitlines():
+        l = line.strip()
+        if l and l not in seen:
+            seen.add(l)
+            deduped.append(l)
+    return "\n".join(deduped)
 
 
 def _html_to_text(html: str, url: str) -> str:
@@ -282,50 +424,96 @@ def _html_to_text(html: str, url: str) -> str:
 
     Pipeline
     --------
-    1. readability-lxml extracts main article / content div
-    2. BeautifulSoup strips remaining tags
-    3. If readability gives thin content (<1500 chars), supplement with a
-       broader extraction of all <p>, <li>, <h2>/<h3>/<h4> tags from the
-       original HTML (handles portal/hub pages like Wikipedia's main page).
-    4. Collapse whitespace
+    1. Try extracting embedded JSON (__NEXT_DATA__, JSON-LD) — best for SPAs
+    2. readability-lxml extracts main article / content div
+    3. BeautifulSoup strips remaining tags
+    4. If readability gives thin content (<1500 chars), supplement with a
+       broader extraction covering card/grid layouts common on game/portal sites
+    5. Collapse whitespace and deduplicate
     """
-    # Step 1: Reader-mode extraction
     doc = Document(html)
-    content_html = doc.summary()  # returns simplified HTML of main content
     title = doc.title() or ""
 
-    # Step 2: Tag stripping
-    soup = BeautifulSoup(content_html, "lxml")
+    # Step 1: Try embedded JSON (Next.js / JSON-LD) — gives clean structured data
+    json_text = _extract_embedded_json(html, title)
+    if len(json_text.strip()) > 500:
+        logger.info("Using embedded JSON extraction (%d chars) for %s", len(json_text), url)
+        return _collapse_whitespace(json_text)
 
-    # Remove elements that sneak through readability
+    # Step 2: Pre-strip scripts/styles so readability doesn't pick up binary blobs
+    pre_soup = BeautifulSoup(html, "lxml")
+    for tag in pre_soup(["script", "style", "noscript", "iframe"]):
+        tag.decompose()
+    clean_html = str(pre_soup)
+
+    # Step 3: Reader-mode extraction on clean HTML
+    doc_clean = Document(clean_html)
+    content_html = doc_clean.summary()
+
+    # Step 4: Tag stripping + readability quality check
+    soup = BeautifulSoup(content_html, "lxml")
     for tag in soup(["script", "style", "nav", "header", "footer",
                      "aside", "form", "button", "input", "noscript"]):
         tag.decompose()
-
     text = soup.get_text(separator="\n")
 
-    # Step 3: Fallback for portal / hub pages where readability under-extracts
+    # Reject if readability result looks like binary noise
+    if not _is_human_readable(text, threshold=0.85):
+        logger.info("readability returned binary/noise content — clearing for %s", url)
+        text = ""
+
+    # Step 5: Fallback for card/grid/portal pages where readability under-extracts
     if len(text.strip()) < 1500:
         logger.info("readability gave thin content (%d chars) — using broad extraction for %s", len(text.strip()), url)
         full_soup = BeautifulSoup(html, "lxml")
         for tag in full_soup(["script", "style", "nav", "header", "footer",
-                              "aside", "form", "button", "input", "noscript",
-                              "[class*='menu']", "[class*='sidebar']"]):
+                              "aside", "form", "button", "input", "noscript"]):
             tag.decompose()
-        # Extract all meaningful text-bearing elements
-        parts = []
-        for el in full_soup.find_all(["h1", "h2", "h3", "h4", "p", "li", "td", "th", "blockquote", "figcaption"]):
+
+        parts: list[str] = []
+        # Standard text elements
+        for el in full_soup.find_all(["h1", "h2", "h3", "h4", "p", "li",
+                                      "td", "th", "blockquote", "figcaption"]):
             t = el.get_text(separator=" ").strip()
-            if t and len(t) > 20:  # skip tiny fragments
+            if t and len(t) > 20 and _is_human_readable(t):
                 parts.append(t)
+
+        # Card/tile content: spans and divs that carry standalone text
+        # (common in game sites, e-commerce, galleries)
+        for el in full_soup.find_all(["span", "div"]):
+            # Only leaf-ish nodes (not containers with many children)
+            children_text = [c for c in el.children
+                             if hasattr(c, 'get_text') or (isinstance(c, str) and c.strip())]
+            if len(children_text) <= 3:
+                t = el.get_text(separator=" ").strip()
+                if 25 < len(t) < 500 and _is_human_readable(t):
+                    parts.append(t)
+
+        # Aria / data attributes often contain the real human-readable content
+        for el in full_soup.find_all(True):
+            for attr in ("aria-label", "data-name", "data-title", "alt", "title"):
+                val = el.get(attr, "").strip()
+                if val and len(val) > 20 and _is_human_readable(val):
+                    parts.append(val)
+
         broad_text = "\n".join(parts)
         if len(broad_text) > len(text):
             text = broad_text
             logger.info("Broad extraction produced %d chars for %s", len(text), url)
 
-    # Prepend title for context
-    if title:
+    # Merge with any JSON-LD we found (even if small)
+    if json_text and len(json_text) > 100:
+        text = json_text + "\n\n" + text
+    elif title:
         text = f"{title}\n\n{text}"
 
-    logger.info("Scraped %d chars from %s", len(text), url)
-    return text
+    return _collapse_whitespace(text)
+
+
+def _collapse_whitespace(text: str) -> str:
+    """Normalise blank lines and strip leading/trailing whitespace."""
+    # Collapse 3+ blank lines into 2
+    text = re.sub(r'\n{3,}', '\n\n', text)
+    # Collapse sequences of spaces/tabs on a single line
+    text = re.sub(r'[ \t]{2,}', ' ', text)
+    return text.strip()
